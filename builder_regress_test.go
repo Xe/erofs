@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -76,6 +77,52 @@ func TestBuildSmallImageOnFile(t *testing.T) {
 		t.Fatalf("image size %d is not a multiple of the block size", len(img))
 	}
 	openAndReadAll(t, img, map[string][]byte{"/a": []byte("hi")})
+}
+
+// A 3 KiB inline file fits in a block but not alongside the superblock.
+// Readers need the whole second block even when its last bytes are unused.
+func TestBuildPadsFinalMetadataBlock(t *testing.T) {
+	f := newImageFile(t)
+	b := NewBuilder(f, WithBlockSize(12), WithEpoch(lazyEpoch))
+	data := bytes.Repeat([]byte("x"), 3*1024)
+	if err := b.AddFile("/a", lazyInfo("a", len(data)), data); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Build(); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := readSuperBlock(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sb.BlocksLo != 2 {
+		t.Fatalf("fixture has %d blocks, want 2", sb.BlocksLo)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(sb.BlocksLo) << sb.BlkSzBits; info.Size() != want {
+		t.Errorf("image size = %d, superblock declares %d bytes", info.Size(), want)
+	}
+
+	t.Run("extract", func(t *testing.T) {
+		fsck, err := exec.LookPath("fsck.erofs")
+		if err != nil {
+			t.Skip("fsck.erofs not installed")
+		}
+		dir := filepath.Join(t.TempDir(), "tree")
+		if out, err := exec.Command(fsck, "--extract="+dir, f.Name()).CombinedOutput(); err != nil {
+			t.Fatalf("fsck.erofs --extract failed: %v\n%s", err, out)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Error("extracted inline file differs from input")
+		}
+	})
 }
 
 // A writer that is not an io.ReaderAt must get the same image as one that is.
